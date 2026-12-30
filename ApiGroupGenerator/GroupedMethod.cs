@@ -1,21 +1,23 @@
-﻿using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-
-namespace Excubo.Generators.Grouping
+﻿namespace Excubo.Generators.Grouping
 {
-    internal struct GroupedMethod
-    {
-        public IMethodSymbol Symbol { get; }
-        public MethodDeclarationSyntax Declaration { get; }
-        public INamedTypeSymbol Group { get; }
-        public string? NewName { get; }
-        public string TargetName => NewName ?? Symbol.Name;
-        public GroupedMethod(IMethodSymbol symbol, MethodDeclarationSyntax declaration, INamedTypeSymbol group, string? new_name)
-        {
-            Symbol = symbol;
-            Declaration = declaration;
-            Group = group;
-            NewName = new_name;
-        }
-    }
+    internal readonly record struct GroupedMethod(
+        string HintName,
+        string CommentsOnMethod,
+        string ReturnType,
+        string TypeParameters,
+        string Constraints,
+        string Parameters,
+        string Arguments,
+        string GroupAccessibility,
+        string GroupTypeKind,
+        bool GroupIsInterface,
+        string GroupName,
+        string MethodName,
+        string TargetName,
+        EquatableArray<ContainingTypeModel> OuterTypes,
+        string NamespaceName);
+
+    internal readonly record struct MethodGroupingResult(
+        EquatableArray<GroupedMethod> Methods,
+        EquatableArray<GroupModel> Groups);
 }

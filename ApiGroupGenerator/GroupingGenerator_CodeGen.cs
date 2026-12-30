@@ -1,6 +1,5 @@
 ﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
-using System.Linq;
 
 namespace Excubo.Generators.Grouping
 {
@@ -49,117 +48,73 @@ namespace Excubo.Generators.Grouping
 
         /// <summary>
         /// This generates code for a specific method within a group.
-        /// We create
-        /// - in the group struct/interface: a method that
-        ///   - matches the return type of the method in the parent
-        ///   - has either the name of the method in the parent, or the new name provided by the user
-        ///   - has the same type parameters as the method in the parent
-        ///   - has the same parameters as the method in the parent
-        ///   - has the same constraints as the method in the parent
-        ///   - has a body that calls the method in the parent (with explicit type parameters, as it might be that not all parameters are inferable)
         /// </summary>
-        /// <param name="method">The method to mirror in the group</param>
-        /// <returns></returns>
         private static string ProcessMethod(GroupedMethod method)
         {
-            var comments_on_method = string.Join("", method.Symbol.DeclaringSyntaxReferences[0].GetSyntax().GetLeadingTrivia().Where(t => IsCommentOrWhitespaceKind(t)).Select(t => t.ToFullString()));
-            var returnType = method.Symbol.ReturnType.ToDisplayString();
-            var type_parameters = string.Join(", ", method.Symbol.TypeArguments.Select(t => t.Name));
-            type_parameters = string.IsNullOrEmpty(type_parameters) ? type_parameters : "<" + type_parameters + ">";
-            var constraints = method.Declaration.ConstraintClauses.ToFullString();
-            constraints = string.IsNullOrEmpty(constraints) ? constraints : " " + constraints.Trim(' ');
-            var parameters = string.Join(", ", method.Symbol.Parameters.Select(p => (p.IsParams ? "params " : "") + p.Type.ToDisplayString() + " " + p.Name));
-            var arguments = string.Join(", ", method.Symbol.Parameters.Select(p => p.Name));
-            var type_kind = method.Group.TypeKind switch { TypeKind.Class => "class", TypeKind.Interface => "interface", _ => "struct" };
-            var method_impl = method.Group.TypeKind == TypeKind.Interface ? string.Empty : $"=> group_internal__parent.{method.Symbol.Name}{type_parameters}({arguments})";
+            var methodImpl = method.GroupIsInterface
+                ? string.Empty
+                : $"=> group_internal__parent.{method.MethodName}{method.TypeParameters}({method.Arguments})";
             var innerCode = $@"
-{method.Group.DeclaredAccessibility.ToString().ToLowerInvariant()} partial {type_kind} {method.Group.Name}
+{method.GroupAccessibility} partial {method.GroupTypeKind} {method.GroupName}
 {{
-    {comments_on_method}
-    public {returnType} {method.TargetName}{type_parameters}({parameters}){constraints}
-        {method_impl};
+    {method.CommentsOnMethod}
+    public {method.ReturnType} {method.TargetName}{method.TypeParameters}({method.Parameters}){method.Constraints}
+        {methodImpl};
 }}";
-            return WrapInOuterTypesAndNamespace(innerCode, method.Group);
+            return WrapInOuterTypesAndNamespace(innerCode, method.OuterTypes, method.NamespaceName);
         }
 
         /// <summary>
         /// This generates code for each unique Group.
-        /// We create
-        /// - in the group struct/interface: a private field that will hold the reference to the parent object,
-        /// - in the group struct/interface: a constructor that takes a reference to the parent and assigns that to the private field,
-        /// - in the containing class: a property of the group struct/interface type that calls the constructor mentioned above.
         /// </summary>
-        /// <param name="group_symbol">The struct/interface to hold all group members</param>
-        /// <returns></returns>
-        private static string ProcessGroup(INamedTypeSymbol group_symbol, INamedTypeSymbol containing_type)
+        private static string ProcessGroup(GroupModel group)
         {
-            // we copy the comment on the struct/interface to the auto-generated property
-            var comments_on_group = string.Join("", group_symbol.DeclaringSyntaxReferences[0].GetSyntax().GetLeadingTrivia().Where(t => IsCommentOrWhitespaceKind(t)).Select(t => t.ToFullString()));
-            /// The containing type is the methods containing type, i.e. the reference we need to hold in order to be able to execute methods.
-            /// If that's equal to the containing type of the <param name="group_symbol"/>,
-            ///     then we need to initialize the property with this,
-            ///     otherwise with this.group_internal__parent.
-            var group_containing_type_is_containing_type = SymbolEqualityComparer.Default.Equals(group_symbol.ContainingType, containing_type);
-            var initializer = group_containing_type_is_containing_type ? "this" : "this.group_internal__parent";
-            var outer_name = containing_type.Name;
-            var outer_type_parameters = string.Join(", ", containing_type.TypeArguments.Select(t => t.Name));
-            outer_type_parameters = string.IsNullOrEmpty(outer_type_parameters) ? outer_type_parameters : "<" + outer_type_parameters + ">";
-            var outer_full_name = outer_name + outer_type_parameters;
-            var type_kind = group_symbol.TypeKind switch { TypeKind.Class => "class", TypeKind.Interface => "interface", _ => "struct" };
-            var interfaces = group_symbol.Interfaces;
-            var parent_interfaces = group_symbol.ContainingType.Interfaces;
-            var interface_to_implement = interfaces.FirstOrDefault(i => parent_interfaces.Any(pi => SymbolEqualityComparer.Default.Equals(i.ContainingType, pi)));
-            var interface_implementation = (interface_to_implement == default ? "" : $@"
-{interface_to_implement.ContainingType.Name}.{interface_to_implement.Name} {interface_to_implement.ContainingType.Name}.{interface_to_implement.Name.Substring(2)} => {group_symbol.Name.Substring(1)};");
-            var field_and_constructor = $@"
-private {outer_full_name} group_internal__parent;
-public {group_symbol.Name}({outer_full_name} parent) {{ this.group_internal__parent = parent; }}";
-            var property = group_symbol.TypeKind == TypeKind.Interface
+            var fieldAndConstructor = $@"
+private {group.OuterFullName} group_internal__parent;
+public {group.GroupName}({group.OuterFullName} parent) {{ this.group_internal__parent = parent; }}";
+            var property = group.GroupIsInterface
                 ? $@"
-{comments_on_group} {group_symbol.Name} {group_symbol.Name.Substring(2)} {{ get; }}"
+{group.CommentsOnGroup} {group.GroupName} {group.GroupName.Substring(2)} {{ get; }}"
                 : $@"
-{comments_on_group} public {group_symbol.Name} {group_symbol.Name.Substring(1)} => new {group_symbol.Name}({initializer});
-{interface_implementation}";
-            var inner_code = $@"
-{group_symbol.DeclaredAccessibility.ToString().ToLowerInvariant()} partial {type_kind} {group_symbol.Name}
+{group.CommentsOnGroup} public {group.GroupName} {group.GroupName.Substring(1)} => new {group.GroupName}({group.Initializer});
+{group.InterfaceImplementation}";
+            var innerCode = $@"
+{group.GroupAccessibility} partial {group.GroupTypeKind} {group.GroupName}
 {{
-    {(group_symbol.TypeKind == TypeKind.Interface ? string.Empty : field_and_constructor)}
+    {(group.GroupIsInterface ? string.Empty : fieldAndConstructor)}
 }}
 {property}
 ";
-            return WrapInOuterTypesAndNamespace(inner_code, group_symbol);
+            return WrapInOuterTypesAndNamespace(innerCode, group.OuterTypes, group.NamespaceName);
         }
 
-        private static string WrapInOuterTypesAndNamespace(string inner_code, ISymbol group_symbol)
+        private static string WrapInOuterTypesAndNamespace(
+            string innerCode,
+            EquatableArray<ContainingTypeModel> outerTypes,
+            string namespaceName)
         {
-            for (var symbol = group_symbol; symbol.ContainingSymbol != null && symbol.ContainingSymbol is INamedTypeSymbol containing_type; symbol = symbol.ContainingSymbol)
+            foreach (var containingType in outerTypes)
             {
-                var accessibility = containing_type.DeclaredAccessibility.ToString().ToLowerInvariant();
-                var type_kind = containing_type.TypeKind switch { TypeKind.Class => "class", TypeKind.Interface => "interface", _ => "struct" };
-                var type_parameters = string.Join(", ", containing_type.TypeArguments.Select(t => t.Name));
-                type_parameters = string.IsNullOrEmpty(type_parameters) ? type_parameters : "<" + type_parameters + ">";
-                inner_code = $@"
-{accessibility} partial {type_kind} {containing_type.Name}{type_parameters}
+                innerCode = $@"
+{containingType.Accessibility} partial {containingType.TypeKind} {containingType.Name}{containingType.TypeParameters}
 {{
-    {inner_code}
+    {innerCode}
 }}
 ";
             }
-            var namespaceName = group_symbol.ContainingNamespace.ToDisplayString();
+
             return @$"
 // <auto-generated />
 namespace {namespaceName}
 {{
-    {inner_code}
+    {innerCode}
 }}
 ";
         }
 
         /// <summary>
-        /// Determines whether trivia is comment or any whitespace. This is used to copy&paste the comments on a type/method to the generated property/method
+        /// Determines whether trivia is comment or any whitespace. This is used to copy&amp;paste the comments on a type/method to the generated property/method.
         /// </summary>
-        /// <param name="trivia"></param>
-        /// <returns></returns>
         private static bool IsCommentOrWhitespaceKind(SyntaxTrivia trivia)
         {
             return trivia.IsKind(SyntaxKind.DocumentationCommentExteriorTrivia)

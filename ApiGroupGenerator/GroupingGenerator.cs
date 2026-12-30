@@ -1,171 +1,259 @@
 ﻿using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using Microsoft.CodeAnalysis.Text;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
-using System.Text;
-using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace Excubo.Generators.Grouping
 {
     [Generator]
     public partial class GroupingGenerator : IIncrementalGenerator
     {
-        public static void Execute(Compilation compilation, ImmutableArray<MethodDeclarationSyntax> methods, SourceProductionContext context)
+        private const string GroupAttributeMetadataName = "Excubo.Generators.Grouping.GroupAttribute";
+
+        public void Initialize(IncrementalGeneratorInitializationContext context)
         {
-            context.AddCode("GroupAttribute", AttributeText);
-
-            var candidate_methods = GetCandidateMethods(methods, compilation);
-
-            var target_methods = candidate_methods
-                .SelectMany(WithAnnotations)                  // unroll methods with multiple group attributes into one long list
-                .Select(WithGroupInformation)                 // enrich with information about the group
-                .Where(m => m != null).Select(m => m!.Value); // take those that have valid group information
-            foreach (var method in target_methods)
+            context.RegisterPostInitializationOutput(static postInitContext =>
             {
-                GenerateMethod(context, method);
-            }
-            var groups = candidate_methods
-                .SelectMany(WithAnnotations)                 // unroll methods with multiple group attributes into one long list
-                .SelectMany(Groups)                          // enrich with information about the group
-                .Distinct()
-                ;
-            foreach (var (group, containing_type) in groups)
+                postInitContext.AddCode("GroupAttribute", AttributeText);
+            });
+
+            var methodEntries = context.SyntaxProvider
+                .ForAttributeWithMetadataName(
+                    fullyQualifiedMetadataName: GroupAttributeMetadataName,
+                    predicate: static (syntaxNode, _) => syntaxNode is MethodDeclarationSyntax,
+                    transform: static (ctx, ct) => TransformMethod(ctx, ct))
+                .Where(static m => m is not null)
+                .Select(static (m, _) => m!.Value);
+
+            var groupedMethods = methodEntries.SelectMany(static (entry, _) => entry.Methods.AsImmutableArray());
+            context.RegisterSourceOutput(groupedMethods, static (spc, method) =>
             {
-                context.AddCode($"group_{group.ToDisplayString()}", ProcessGroup(group, containing_type));
-            }
+                spc.AddCode(method.HintName, ProcessMethod(method));
+            });
+
+            var distinctGroups = methodEntries
+                .Select(static (entry, _) => entry.Groups)
+                .Collect()
+                .SelectMany(static (allGroups, _) => allGroups
+                    .SelectMany(static g => g)
+                    .Distinct()
+                    .ToImmutableArray());
+
+            context.RegisterSourceOutput(distinctGroups, static (spc, group) =>
+            {
+                spc.AddCode(group.HintName, ProcessGroup(group));
+            });
         }
 
-        private static void GenerateMethod(SourceProductionContext context, GroupedMethod method)
+        private static MethodGroupingResult? TransformMethod(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
         {
-            context.AddCode($"group_{method.Group.ToDisplayString()}_{method.Symbol.ToDisplayString()}", ProcessMethod(method));
-        }
+            ct.ThrowIfCancellationRequested();
 
-        /// <summary>
-        /// Enumerate methods with at least one Group attribute
-        /// </summary>
-        /// <param name="receiver"></param>
-        /// <param name="compilation"></param>
-        /// <returns></returns>
-        private static IEnumerable<Method> GetCandidateMethods(ImmutableArray<MethodDeclarationSyntax> methods, Compilation compilation)
-        {
-            // loop over the candidate methods, and keep the ones that are actually annotated
-            foreach (var method_declaration in methods)
+            if (ctx.TargetSymbol is not IMethodSymbol methodSymbol || ctx.TargetNode is not MethodDeclarationSyntax declaration)
             {
-                var model = compilation.GetSemanticModel(method_declaration.SyntaxTree);
-                var method_symbol = model.GetDeclaredSymbol(method_declaration);
-                if (method_symbol is null)
+                return null;
+            }
+
+            var containingClass = methodSymbol.ContainingType;
+            if (containingClass is null)
+            {
+                return null;
+            }
+
+            var methodSyntaxRef = methodSymbol.DeclaringSyntaxReferences.FirstOrDefault();
+            var methodSyntax = methodSyntaxRef is not null ? methodSyntaxRef.GetSyntax(ct) : declaration;
+            var commentsOnMethod = string.Join(
+                "",
+                methodSyntax.GetLeadingTrivia()
+                    .Where(static t => IsCommentOrWhitespaceKind(t))
+                    .Select(static t => t.ToFullString()));
+
+            var returnType = methodSymbol.ReturnType.ToDisplayString();
+            var typeParameters = FormatTypeParameters(methodSymbol.TypeArguments);
+            var constraints = declaration.ConstraintClauses.ToFullString();
+            constraints = string.IsNullOrEmpty(constraints) ? constraints : " " + constraints.Trim(' ');
+            var parameters = string.Join(", ", methodSymbol.Parameters.Select(static p => (p.IsParams ? "params " : "") + p.Type.ToDisplayString() + " " + p.Name));
+            var arguments = string.Join(", ", methodSymbol.Parameters.Select(static p => p.Name));
+            var methodDisplayString = methodSymbol.ToDisplayString();
+
+            var methods = new List<GroupedMethod>();
+            var groups = new List<GroupModel>();
+
+            foreach (var attribute in ctx.Attributes)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (!TryGetGroupArguments(attribute, ctx.SemanticModel, ct, out var groupType, out var newName))
                 {
                     continue;
                 }
-                if (method_symbol.GetAttributes().Any(ad => ad.AttributeClass != null && (ad.AttributeClass.Name == "Group" || ad.AttributeClass.Name == "GroupAttribute")))
+
+                var groupOuterTypes = ExtractOuterTypes(groupType);
+                var groupNamespace = groupType.ContainingNamespace.ToDisplayString();
+                var groupAccessibility = groupType.DeclaredAccessibility.ToString().ToLowerInvariant();
+                var groupTypeKind = GetTypeKindKeyword(groupType.TypeKind);
+                var groupIsInterface = groupType.TypeKind == TypeKind.Interface;
+
+                methods.Add(new GroupedMethod(
+                    HintName: $"group_{groupType.ToDisplayString()}_{methodDisplayString}",
+                    CommentsOnMethod: commentsOnMethod,
+                    ReturnType: returnType,
+                    TypeParameters: typeParameters,
+                    Constraints: constraints,
+                    Parameters: parameters,
+                    Arguments: arguments,
+                    GroupAccessibility: groupAccessibility,
+                    GroupTypeKind: groupTypeKind,
+                    GroupIsInterface: groupIsInterface,
+                    GroupName: groupType.Name,
+                    MethodName: methodSymbol.Name,
+                    TargetName: newName ?? methodSymbol.Name,
+                    OuterTypes: groupOuterTypes,
+                    NamespaceName: groupNamespace));
+
+                // Every type sitting between the group type and the method's containing type is also a group type (for nested groups).
+                for (INamedTypeSymbol? current = groupType;
+                    current is not null && !SymbolEqualityComparer.Default.Equals(current, containingClass);
+                    current = current.ContainingType)
                 {
-                    yield return new Method(method_symbol, method_declaration, model);
+                    groups.Add(CreateGroupModel(current, containingClass, ct));
                 }
             }
-        }
 
-        /// <summary>
-        /// Enumerate all Group attributes for a given method
-        /// </summary>
-        /// <param name="method">A method</param>
-        /// <returns>An enumeration of all group attributes of the given method</returns>
-        private static IEnumerable<AnnotatedMethod> WithAnnotations(Method method)
-        {
-            return method.Declaration.AttributeLists                                                     // in all attribute lists
-                .SelectMany(l => l.Attributes)                                                           // list all the attributes
-                .Where(a => a.Name.ToString().Equals("Group")                                            // and consider all that are the Group attribute
-                || a.Name.ToString().Contains("GroupAttribute"))                                         // (or those who use the Group attribute in the more verbose forms)
-                .Select(attribute => new AnnotatedMethod(method.Symbol, method.Declaration, method.SemanticModel, attribute)); // return the attribute together with corresponding method symbol and declaration
-        }
-
-        /// <summary>
-        /// Enriches the method information with information about the group
-        /// </summary>
-        /// <param name="method">An annotated method</param>
-        /// <returns>Same method with Group annotation information</returns>
-        private static GroupedMethod? WithGroupInformation(AnnotatedMethod method)
-        {
-            if (method.Attribute.ArgumentList is null)
+            if (methods.Count == 0 && groups.Count == 0)
             {
                 return null;
             }
-            var attribute_arguments = method.Attribute.ArgumentList.Arguments;
-            var group_symbol = GetGroupTypeSymbol(method.SemanticModel, attribute_arguments);
-            if (group_symbol != null && group_symbol.Value.Symbol is INamedTypeSymbol group_type)
-            {
-                var new_name = attribute_arguments.Count == 2 ? attribute_arguments.Last().Expression.ToString().Trim('\"') : null;
-                return new GroupedMethod(method.Symbol, method.Declaration, group_type, new_name);
-            }
-            else
-            {
-                return null;
-            }
+
+            return new MethodGroupingResult(
+                methods.ToEquatableArray(),
+                groups.Distinct().ToEquatableArray());
         }
 
-        /// <summary>
-        /// Enriches the method information with information about the group
-        /// </summary>
-        /// <param name="method">An annotated method</param>
-        /// <returns>Same method with Group annotation information</returns>
-        private static IEnumerable<(INamedTypeSymbol GroupType, INamedTypeSymbol ContainingType)> Groups(AnnotatedMethod method)
+        private static GroupModel CreateGroupModel(INamedTypeSymbol groupSymbol, INamedTypeSymbol containingType, CancellationToken ct)
         {
-            var containing_class = method.Symbol.ContainingType;
-            if (method.Attribute.ArgumentList is null)
+            var groupSyntaxRef = groupSymbol.DeclaringSyntaxReferences.FirstOrDefault();
+            var commentsOnGroup = groupSyntaxRef is null
+                ? string.Empty
+                : string.Join(
+                    "",
+                    groupSyntaxRef.GetSyntax(ct).GetLeadingTrivia()
+                        .Where(static t => IsCommentOrWhitespaceKind(t))
+                        .Select(static t => t.ToFullString()));
+
+            var groupContainingTypeIsContainingType = SymbolEqualityComparer.Default.Equals(groupSymbol.ContainingType, containingType);
+            var initializer = groupContainingTypeIsContainingType ? "this" : "this.group_internal__parent";
+            var outerFullName = containingType.Name + FormatTypeParameters(containingType.TypeArguments);
+            var typeKind = GetTypeKindKeyword(groupSymbol.TypeKind);
+
+            var interfaceImplementation = string.Empty;
+            if (groupSymbol.ContainingType is not null)
             {
-                yield break;
+                var interfaces = groupSymbol.Interfaces;
+                var parentInterfaces = groupSymbol.ContainingType.Interfaces;
+                var interfaceToImplement = interfaces.FirstOrDefault(i => parentInterfaces.Any(pi => SymbolEqualityComparer.Default.Equals(i.ContainingType, pi)));
+                if (interfaceToImplement is not null)
+                {
+                    interfaceImplementation = $@"
+{interfaceToImplement.ContainingType.Name}.{interfaceToImplement.Name} {interfaceToImplement.ContainingType.Name}.{interfaceToImplement.Name.Substring(2)} => {groupSymbol.Name.Substring(1)};";
+                }
             }
-            var attribute_arguments = method.Attribute.ArgumentList.Arguments;
-            var group_symbol = GetGroupTypeSymbol(method.SemanticModel, attribute_arguments);
-            if (group_symbol == null || group_symbol.Value.Symbol is not INamedTypeSymbol)
-            {
-                yield break;
-            }
-            // the group type that is used needs to be a child of the methods containing type.
-            // every type that sits between the group type and the methods containing type is considered to be a group type.
-            // this enables the situation
-            // public partial struct GOuter {
-            //      public partial struct GInner { }
-            // }
-            // [Group(typeof(GOuter.GInner))] public void Foo() {}
-            //
-            // GOuter.GInner is a group type by usage in the attribute.
-            // If we didn't consider GOuter to be a group type too, there would not be any code to make an instance of GOuter available to the user
-            for (var type = group_symbol.Value.Symbol; !SymbolEqualityComparer.Default.Equals(type, method.Symbol.ContainingType) && type is INamedTypeSymbol a_group_type; type = type.ContainingType)
-            {
-                yield return (GroupType: a_group_type, ContainingType: containing_class);
-            }
+
+            return new GroupModel(
+                HintName: $"group_{groupSymbol.ToDisplayString()}",
+                CommentsOnGroup: commentsOnGroup,
+                Initializer: initializer,
+                OuterFullName: outerFullName,
+                GroupAccessibility: groupSymbol.DeclaredAccessibility.ToString().ToLowerInvariant(),
+                GroupTypeKind: typeKind,
+                GroupIsInterface: groupSymbol.TypeKind == TypeKind.Interface,
+                GroupName: groupSymbol.Name,
+                InterfaceImplementation: interfaceImplementation,
+                OuterTypes: ExtractOuterTypes(groupSymbol),
+                NamespaceName: groupSymbol.ContainingNamespace.ToDisplayString());
         }
 
-        /// <summary>
-        /// Identify the struct type that will contain the group's members.
-        /// </summary>
-        /// <param name="model">The semantic model</param>
-        /// <param name="attribute_arguments">the attribute arguments on the method</param>
-        /// <returns></returns>
-        private static SymbolInfo? GetGroupTypeSymbol(SemanticModel model, SeparatedSyntaxList<AttributeArgumentSyntax> attribute_arguments)
+        private static EquatableArray<ContainingTypeModel> ExtractOuterTypes(ISymbol groupSymbol)
         {
-            var first_argument = attribute_arguments.FirstOrDefault();
-            if (first_argument == default // The DEV did not yet provide an argument to this group. This can't compile (the attribute requires at least one), so we ignore this.
-                || first_argument.Expression is not TypeOfExpressionSyntax typeof_expression) // the first argument doesn't seem to be a typeof(T), so this can't yet be right either.
+            var outerTypes = new List<ContainingTypeModel>();
+            for (var symbol = groupSymbol; symbol.ContainingSymbol is INamedTypeSymbol containingType; symbol = symbol.ContainingSymbol)
             {
-                return null;
+                outerTypes.Add(new ContainingTypeModel(
+                    Accessibility: containingType.DeclaredAccessibility.ToString().ToLowerInvariant(),
+                    TypeKind: GetTypeKindKeyword(containingType.TypeKind),
+                    Name: containingType.Name,
+                    TypeParameters: FormatTypeParameters(containingType.TypeArguments)));
             }
-            var type_arg_param = typeof_expression.Type;
-            var type_symbol = model.GetSymbolInfo(type_arg_param);
-            return type_symbol;
+
+            return outerTypes.ToEquatableArray();
         }
-        public void Initialize(IncrementalGeneratorInitializationContext context)
+
+        private static string FormatTypeParameters(ImmutableArray<ITypeSymbol> typeArguments)
         {
-            // Register a syntax receiver that will be created for each generation pass
-            IncrementalValuesProvider<MethodDeclarationSyntax> methods = context.SyntaxProvider.CreateSyntaxProvider(
-                predicate: static (syntax_node, _) => syntax_node is MethodDeclarationSyntax memberDeclarationSyntax && memberDeclarationSyntax.AttributeLists.Count > 0,
-                transform: static (context, _) => context.Node as MethodDeclarationSyntax)
-                .Where(static m => m is not null)!;
-            IncrementalValueProvider<(Compilation, ImmutableArray<MethodDeclarationSyntax>)> compilationAndMethods = context.CompilationProvider.Combine(methods.Collect());
-            context.RegisterSourceOutput(compilationAndMethods, static (spc, source) => Execute(source.Item1, source.Item2, spc));
+            if (typeArguments.IsDefaultOrEmpty)
+            {
+                return string.Empty;
+            }
+
+            var joined = string.Join(", ", typeArguments.Select(static t => t.Name));
+            return string.IsNullOrEmpty(joined) ? joined : "<" + joined + ">";
+        }
+
+        private static string GetTypeKindKeyword(TypeKind typeKind)
+        {
+            return typeKind switch
+            {
+                TypeKind.Class => "class",
+                TypeKind.Interface => "interface",
+                _ => "struct"
+            };
+        }
+
+        private static bool TryGetGroupArguments(
+            AttributeData attribute,
+            SemanticModel semanticModel,
+            CancellationToken ct,
+            out INamedTypeSymbol groupType,
+            out string? newName)
+        {
+            groupType = null!;
+            newName = null;
+
+            if (!attribute.ConstructorArguments.IsEmpty
+                && attribute.ConstructorArguments[0].Value is INamedTypeSymbol ctorType
+                && ctorType.TypeKind != TypeKind.Error)
+            {
+                groupType = ctorType;
+                if (attribute.ConstructorArguments.Length >= 2)
+                {
+                    newName = attribute.ConstructorArguments[1].Value as string;
+                }
+                return true;
+            }
+
+            // Fallback to syntax inspection (e.g. when typeof(GGroup) inside a generic container triggers CS0416).
+            if (attribute.ApplicationSyntaxReference?.GetSyntax(ct) is AttributeSyntax attrSyntax
+                && attrSyntax.ArgumentList is { Arguments: { Count: > 0 } args }
+                && args[0].Expression is TypeOfExpressionSyntax typeofExpression)
+            {
+                var symbolInfo = semanticModel.GetSymbolInfo(typeofExpression.Type, ct);
+                if (symbolInfo.Symbol is INamedTypeSymbol syntaxGroupType && syntaxGroupType.TypeKind != TypeKind.Error)
+                {
+                    groupType = syntaxGroupType;
+                    if (args.Count == 2)
+                    {
+                        var constantVal = semanticModel.GetConstantValue(args[1].Expression, ct);
+                        newName = constantVal.HasValue && constantVal.Value is string s
+                            ? s
+                            : args[1].Expression.ToString().Trim('\"');
+                    }
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 }

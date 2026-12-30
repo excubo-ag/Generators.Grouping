@@ -10,5 +10,10 @@ namespace Excubo.Generators.Grouping
         {
             context.AddSource(hint_name.Replace("<", "_").Replace(">", "_"), SourceText.From(code.NormalizeWhitespace(), Encoding.UTF8));
         }
+
+        public static void AddCode(this IncrementalGeneratorPostInitializationContext context, string hint_name, string code)
+        {
+            context.AddSource(hint_name.Replace("<", "_").Replace(">", "_"), SourceText.From(code.NormalizeWhitespace(), Encoding.UTF8));
+        }
     }
 }

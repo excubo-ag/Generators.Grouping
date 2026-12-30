@@ -1,20 +1,21 @@
-﻿using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-
-namespace Excubo.Generators.Grouping
+﻿namespace Excubo.Generators.Grouping
 {
-    internal struct AnnotatedMethod
-    {
-        public IMethodSymbol Symbol { get; }
-        public MethodDeclarationSyntax Declaration { get; }
-        public AttributeSyntax Attribute { get; }
-        public SemanticModel SemanticModel { get; }
-        public AnnotatedMethod(IMethodSymbol symbol, MethodDeclarationSyntax declaration, SemanticModel model, AttributeSyntax attribute)
-        {
-            Symbol = symbol;
-            Declaration = declaration;
-            SemanticModel = model;
-            Attribute = attribute;
-        }
-    }
+    internal readonly record struct ContainingTypeModel(
+        string Accessibility,
+        string TypeKind,
+        string Name,
+        string TypeParameters);
+
+    internal readonly record struct GroupModel(
+        string HintName,
+        string CommentsOnGroup,
+        string Initializer,
+        string OuterFullName,
+        string GroupAccessibility,
+        string GroupTypeKind,
+        bool GroupIsInterface,
+        string GroupName,
+        string InterfaceImplementation,
+        EquatableArray<ContainingTypeModel> OuterTypes,
+        string NamespaceName);
 }
