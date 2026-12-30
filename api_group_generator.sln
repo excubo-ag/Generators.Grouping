@@ -31,6 +31,7 @@ Global
 		{66189992-06A6-4A62-83D6-CD266541657E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{66189992-06A6-4A62-83D6-CD266541657E}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{66189992-06A6-4A62-83D6-CD266541657E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{66189992-06A6-4A62-83D6-CD266541657E}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
